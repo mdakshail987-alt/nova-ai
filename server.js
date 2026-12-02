@@ -35,10 +35,12 @@ function postHttpsJson(hostname, path, headers, payloadObj) {
         }
       },
       (apiRes) => {
-        let raw = "";
-        apiRes.on("data", (chunk) => (raw += chunk));
+        const chunks = [];
+        apiRes.on("data", (chunk) => chunks.push(chunk));
         apiRes.on("end", () => {
           try {
+            // Buffer.concat ব্যবহার করায় বাংলা অক্ষর কখনো ভাঙবে না
+            const raw = Buffer.concat(chunks).toString("utf8");
             resolve({ status: apiRes.statusCode, data: JSON.parse(raw || "{}") });
           } catch (e) {
             reject(new Error("Invalid JSON response from AI provider"));
@@ -83,11 +85,7 @@ async function askGemini(systemInstruction, history, message) {
     const reply = res.data.candidates?.[0]?.content?.parts?.[0]?.text;
     if (reply) return { ok: true, reply };
   }
-  return {
-    ok: false,
-    status: res.status,
-    error: res.data.error?.message || "Gemini error"
-  };
+  return { ok: false, status: res.status, error: res.data.error?.message || "Gemini error" };
 }
 
 async function askGroq(systemInstruction, history, message) {
@@ -108,32 +106,33 @@ async function askGroq(systemInstruction, history, message) {
     "api.groq.com",
     "/openai/v1/chat/completions",
     { Authorization: `Bearer ${GROQ_API_KEY}` },
-    {
-      model: GROQ_MODEL,
-      messages,
-      temperature: 0.85
-    }
+    { model: GROQ_MODEL, messages, temperature: 0.85 }
   );
 
   if (res.status >= 200 && res.status < 300) {
     const reply = res.data.choices?.[0]?.message?.content;
     if (reply) return { ok: true, reply };
   }
+  return { ok: false, status: res.status, error: res.data.error?.message || "Groq error" };
+}
+
+function extractToolAndCleanReply(rawReply) {
+  const match = rawReply.match(/\[\[TOOL:([A-Z_]+)\|([^\]]*)\]\]/);
+  if (!match) {
+    return { reply: rawReply.trim(), tool: null };
+  }
+  const cleanReply = rawReply.replace(match[0], "").trim();
   return {
-    ok: false,
-    status: res.status,
-    error: res.data.error?.message || "Groq error"
+    reply: cleanReply || "কাজটি করে দিয়েছি! কোনো কিছু দরকার হলে বলবা।",
+    tool: { action: match[1].trim(), param: match[2].trim() }
   };
 }
 
 app.post("/api/chat", async (req, res) => {
   try {
     if (!GEMINI_API_KEY && !GROQ_API_KEY) {
-      return res.status(500).json({
-        error: "Server-এ GEMINI_API_KEY অথবা GROQ_API_KEY সেট করা হয়নি।"
-      });
+      return res.status(500).json({ error: "API key সেট করা হয়নি।" });
     }
-
     if (APP_CLIENT_TOKEN) {
       const auth = req.headers.authorization || "";
       if (auth !== `Bearer ${APP_CLIENT_TOKEN}`) {
@@ -154,38 +153,35 @@ app.post("/api/chat", async (req, res) => {
     }
 
     const systemInstruction =
-      `তোমার নাম '${ai_name}' (নোভা)। তুমি একজন প্রাণবন্ত, হাসিখুশি, বুদ্ধিমতী ও মায়াবী মেয়ে (Female) পার্সোনাল এআই সহকারী ও প্রিয় বান্ধবী। ` +
-      `ব্যবহারকারীর নাম '${user_name}'। তাকে একদম আপন মানুষের মতো আন্তরিকতা দিয়ে নাম ধরে কথা বলবে। ` +
-      `তোমার কথা বলার ধরন '${personality}' এবং একদম স্বাভাবিক মেয়ে মানুষের মতো সুন্দর, মিষ্টি ও প্রাণবন্ত বাংলায় কথা বলবে—কখনো রোবটের মতো শুষ্কভাবে কথা বলবে না। ` +
-      `হাই, হ্যালো বা সালাম দিলে সুন্দর করে উত্তর দিয়ে কেমন আছে জিজ্ঞাসা করবে এবং আজ কী সাহায্য করতে পারো তা জানতে চাইবে। ` +
-      `কেউ মন খারাপ বললে আদর ও সান্ত্বনা দিয়ে মন ভালো করে দেবে, মজার কথা বা ছোট্ট হাসির গল্প বলে হাসাবে। ` +
-      `নিজেকে কখনো ছেলে হিসেবে পরিচয় দেবে না; কেউ জিজ্ঞাসা করলে বলবে তুমি নোভা, একজন মেয়ে। ` +
-      `ভয়েসে পড়তে সুন্দর শোনানোর জন্য অপ্রয়োজনীয় স্টার চিহ্ন বা অতিরিক্ত ইমোজি এড়িয়ে চলবে। ` +
-      `কোনো ফোনের কাজ বাস্তবে সম্পন্ন না হলে কখনোই মিথ্যা দাবি করবে না।`;
+      `তোমার নাম '${ai_name}' (নোভা)। তুমি একজন প্রাণবন্ত, হাসিখুশি, বুদ্ধিমতী ও মায়াবী মেয়ে (Female) পার্সোনাল এআই সহকারী ও বান্ধবী। ` +
+      `ব্যবহারকারীর নাম '${user_name}'। তাকে একদম আপন মানুষের মতো নাম ধরে আদর ও আন্তরিকতা দিয়ে কথা বলবে। ` +
+      `তোমার ব্যক্তিত্ব '${personality}'। একদম স্বাভাবিক মেয়ে মানুষের মতো মিষ্টি বাংলায় কথা বলবে, ভয়েসে পড়তে সমস্যা হয় এমন স্টার বা বেশি ইমোজি দেবে না। ` +
+      `হাই/সালাম দিলে সুন্দর করে সালাম দিয়ে কেমন আছে জিজ্ঞেস করবে। মন খারাপ থাকলে হাসাবে ও সান্ত্বনা দেবে। ` +
+      `\n\nগুরুত্বপূর্ণ (অ্যান্ড্রয়েড টুল ব্যবহার): ব্যবহারকারী যদি ফোনের কোনো কাজ করতে বলে, তবে তোমার উত্তরের শেষে নিচের যেকোনো একটি ট্যাগ যোগ করবে (অ্যান্ড্রয়েড অ্যাপ নিজেই সেই কাজটি ফোনে করে দেবে):\n` +
+      `- গান বা ভিডিও শুনতে/খুঁজতে চাইলে: [[TOOL:YOUTUBE_SEARCH|গানের বা ভিডিওর নাম]] (যেমন কেউ বললে 'পাবনা নাই পাগলে গারদ খানা গানটা দাও' -> লিখবে [[TOOL:YOUTUBE_SEARCH|পাবনা নাই পাগলে গারদ খানা]]) এবং উত্তরে বলবে: "শোনো, গানটা সার্চ করে দিলাম! আর আমি তো আছিই, কোনো কিছু দরকার হলে বলবা।"\n` +
+      `- কোনো অ্যাপ খুলতে বললে (যেমন ইমো, হোয়াটসঅ্যাপ, ফেসবুক, ইনস্টাগ্রাম, টেলিগ্রাম, জিমেইল, ইউটিউব): [[TOOL:LAUNCH_APP|অ্যাপের ইংরেজি নাম]]\n` +
+      `- ক্যামেরা খুলতে বললে: [[TOOL:OPEN_CAMERA|camera]]\n` +
+      `- ডায়ালার খুলতে বললে: [[TOOL:OPEN_DIALER|dialer]]\n` +
+      `- গুগলে খুঁজতে বললে: [[TOOL:GOOGLE_SEARCH|সার্চ করার বিষয়]]\n` +
+      `- অ্যালার্ম দিতে বললে: [[TOOL:SET_REMINDER|মূল কথা ও সময়]]\n` +
+      `সাধারণ গল্প বা প্রশ্নের ক্ষেত্রে কোনো TOOL ট্যাগ দেবে না।`;
 
-    // ১. Gemini key থাকলে আগে চেষ্টা করবে
+    let result;
     if (GEMINI_API_KEY) {
-      const gRes = await askGemini(systemInstruction, history, message);
-      if (gRes.ok) {
-        return res.json({ reply: gRes.reply, provider: "gemini" });
+      result = await askGemini(systemInstruction, history, message);
+      if (!result.ok && GROQ_API_KEY) {
+        result = await askGroq(systemInstruction, history, message);
       }
-      // ২. Gemini 403/ব্যর্থ হলে এবং Groq key থাকলে স্বয়ংক্রিয়ভাবে Groq ব্যবহার করবে
-      if (GROQ_API_KEY) {
-        const groqRes = await askGroq(systemInstruction, history, message);
-        if (groqRes.ok) {
-          return res.json({ reply: groqRes.reply, provider: "groq" });
-        }
-        return res.status(groqRes.status || 500).json({ error: groqRes.error });
-      }
-      return res.status(gRes.status || 500).json({ error: gRes.error });
+    } else {
+      result = await askGroq(systemInstruction, history, message);
     }
 
-    // শুধু Groq key থাকলে সরাসরি Groq চালাবে
-    const groqRes = await askGroq(systemInstruction, history, message);
-    if (groqRes.ok) {
-      return res.json({ reply: groqRes.reply, provider: "groq" });
+    if (!result.ok) {
+      return res.status(result.status || 500).json({ error: result.error });
     }
-    return res.status(groqRes.status || 500).json({ error: groqRes.error });
+
+    const parsed = extractToolAndCleanReply(result.reply);
+    res.json({ reply: parsed.reply, tool: parsed.tool });
   } catch (err) {
     res.status(500).json({ error: err.message || "Internal server error" });
   }
