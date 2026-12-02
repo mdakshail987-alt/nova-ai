@@ -1,68 +1,136 @@
-
 const express = require("express");
 const https = require("https");
 
 const app = express();
 app.use(express.json({ limit: "1mb" }));
 
-const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
+const GEMINI_API_KEY = process.env.GEMINI_API_KEY || "";
+const GROQ_API_KEY = process.env.GROQ_API_KEY || "";
 const APP_CLIENT_TOKEN = process.env.APP_CLIENT_TOKEN || "";
-const PRIMARY_MODEL = "gemini-3.5-flash-lite";
-const FALLBACK_MODEL = "gemini-3.8-flash";
 
-// ব্রাউজারে লিংক খুললেই বুঝতে পারবে সার্ভার ও API Key ঠিক আছে কিনা
+const GEMINI_MODEL = "gemini-3.5-flash-lite";
+const GROQ_MODEL = "llama-3.3-70b-versatile";
+
 app.get("/", (req, res) => {
   res.json({
     status: "Nova AI Secure Backend is running",
-    primaryModel: PRIMARY_MODEL,
-    apiKeyConfigured: Boolean(GEMINI_API_KEY)
+    geminiConfigured: Boolean(GEMINI_API_KEY),
+    groqConfigured: Boolean(GROQ_API_KEY)
   });
 });
 
-function callGeminiAPI(modelName, payloadObj) {
+function postHttpsJson(hostname, path, headers, payloadObj) {
   return new Promise((resolve, reject) => {
     const postData = JSON.stringify(payloadObj);
-    const options = {
-      hostname: "generativelanguage.googleapis.com",
-      path: `/v1beta/models/${modelName}:generateContent`,
-      method: "POST",
-      timeout: 25000,
-      headers: {
-        "Content-Type": "application/json",
-        "Content-Length": Buffer.byteLength(postData),
-        "x-goog-api-key": GEMINI_API_KEY
-      }
-    };
-
-    const req = https.request(options, (apiRes) => {
-      let raw = "";
-      apiRes.on("data", (chunk) => {
-        raw += chunk;
-      });
-      apiRes.on("end", () => {
-        try {
-          const json = JSON.parse(raw || "{}");
-          resolve({ status: apiRes.statusCode, data: json });
-        } catch (e) {
-          reject(new Error("Gemini response parse failed"));
+    const req = https.request(
+      {
+        hostname,
+        path,
+        method: "POST",
+        timeout: 25000,
+        headers: {
+          "Content-Type": "application/json",
+          "Content-Length": Buffer.byteLength(postData),
+          ...headers
         }
-      });
-    });
+      },
+      (apiRes) => {
+        let raw = "";
+        apiRes.on("data", (chunk) => (raw += chunk));
+        apiRes.on("end", () => {
+          try {
+            resolve({ status: apiRes.statusCode, data: JSON.parse(raw || "{}") });
+          } catch (e) {
+            reject(new Error("Invalid JSON response from AI provider"));
+          }
+        });
+      }
+    );
 
-    req.on("timeout", () => {
-      req.destroy(new Error("Gemini API request timeout"));
-    });
+    req.on("timeout", () => req.destroy(new Error("AI API request timeout")));
     req.on("error", (err) => reject(err));
     req.write(postData);
     req.end();
   });
 }
 
+async function askGemini(systemInstruction, history, message) {
+  const contents = [];
+  if (Array.isArray(history)) {
+    for (const item of history.slice(-10)) {
+      if (item && item.content) {
+        contents.push({
+          role: item.role === "assistant" ? "model" : "user",
+          parts: [{ text: String(item.content) }]
+        });
+      }
+    }
+  }
+  contents.push({ role: "user", parts: [{ text: message }] });
+
+  const res = await postHttpsJson(
+    "generativelanguage.googleapis.com",
+    `/v1beta/models/${GEMINI_MODEL}:generateContent`,
+    { "x-goog-api-key": GEMINI_API_KEY },
+    {
+      systemInstruction: { parts: [{ text: systemInstruction }] },
+      contents,
+      generationConfig: { temperature: 0.85, topP: 0.95 }
+    }
+  );
+
+  if (res.status >= 200 && res.status < 300) {
+    const reply = res.data.candidates?.[0]?.content?.parts?.[0]?.text;
+    if (reply) return { ok: true, reply };
+  }
+  return {
+    ok: false,
+    status: res.status,
+    error: res.data.error?.message || "Gemini error"
+  };
+}
+
+async function askGroq(systemInstruction, history, message) {
+  const messages = [{ role: "system", content: systemInstruction }];
+  if (Array.isArray(history)) {
+    for (const item of history.slice(-10)) {
+      if (item && item.content) {
+        messages.push({
+          role: item.role === "assistant" ? "assistant" : "user",
+          content: String(item.content)
+        });
+      }
+    }
+  }
+  messages.push({ role: "user", content: message });
+
+  const res = await postHttpsJson(
+    "api.groq.com",
+    "/openai/v1/chat/completions",
+    { Authorization: `Bearer ${GROQ_API_KEY}` },
+    {
+      model: GROQ_MODEL,
+      messages,
+      temperature: 0.85
+    }
+  );
+
+  if (res.status >= 200 && res.status < 300) {
+    const reply = res.data.choices?.[0]?.message?.content;
+    if (reply) return { ok: true, reply };
+  }
+  return {
+    ok: false,
+    status: res.status,
+    error: res.data.error?.message || "Groq error"
+  };
+}
+
 app.post("/api/chat", async (req, res) => {
   try {
-    if (!GEMINI_API_KEY) {
+    if (!GEMINI_API_KEY && !GROQ_API_KEY) {
       return res.status(500).json({
-        error: "Server-এ GEMINI_API_KEY সেট করা হয়নি। Render Environment Variables-এ যুক্ত করুন।"
+        error: "Server-এ GEMINI_API_KEY অথবা GROQ_API_KEY সেট করা হয়নি।"
       });
     }
 
@@ -92,48 +160,32 @@ app.post("/api/chat", async (req, res) => {
       `হাই, হ্যালো বা সালাম দিলে সুন্দর করে উত্তর দিয়ে কেমন আছে জিজ্ঞাসা করবে এবং আজ কী সাহায্য করতে পারো তা জানতে চাইবে। ` +
       `কেউ মন খারাপ বললে আদর ও সান্ত্বনা দিয়ে মন ভালো করে দেবে, মজার কথা বা ছোট্ট হাসির গল্প বলে হাসাবে। ` +
       `নিজেকে কখনো ছেলে হিসেবে পরিচয় দেবে না; কেউ জিজ্ঞাসা করলে বলবে তুমি নোভা, একজন মেয়ে। ` +
-      `কথাগুলো যেন ভয়েসে পড়তেও সুন্দর শোনায় সেজন্য অপ্রয়োজনীয় স্টার চিহ্ন বা অতিরিক্ত ইমোজি ব্যবহার করবে না (শুধু খুব সাধারণভাবে লিখবে)। ` +
-      `কেউ ওয়েবসাইট, SVG লোগো বা প্রোগ্রামিং কোড বানাতে বললে পরিষ্কার ও সম্পূর্ণ কোড লিখে দেবে। ` +
-      `কোনো ফোনের কাজ বাস্তবে সম্পন্ন না হলে কখনোই মিথ্যা বলবে না যে কাজটি হয়ে গেছে।`;
+      `ভয়েসে পড়তে সুন্দর শোনানোর জন্য অপ্রয়োজনীয় স্টার চিহ্ন বা অতিরিক্ত ইমোজি এড়িয়ে চলবে। ` +
+      `কোনো ফোনের কাজ বাস্তবে সম্পন্ন না হলে কখনোই মিথ্যা দাবি করবে না।`;
 
-    const contents = [];
-    if (Array.isArray(history)) {
-      for (const item of history.slice(-10)) {
-        if (item && item.content) {
-          contents.push({
-            role: item.role === "assistant" ? "model" : "user",
-            parts: [{ text: String(item.content) }]
-          });
+    // ১. Gemini key থাকলে আগে চেষ্টা করবে
+    if (GEMINI_API_KEY) {
+      const gRes = await askGemini(systemInstruction, history, message);
+      if (gRes.ok) {
+        return res.json({ reply: gRes.reply, provider: "gemini" });
+      }
+      // ২. Gemini 403/ব্যর্থ হলে এবং Groq key থাকলে স্বয়ংক্রিয়ভাবে Groq ব্যবহার করবে
+      if (GROQ_API_KEY) {
+        const groqRes = await askGroq(systemInstruction, history, message);
+        if (groqRes.ok) {
+          return res.json({ reply: groqRes.reply, provider: "groq" });
         }
+        return res.status(groqRes.status || 500).json({ error: groqRes.error });
       }
-    }
-    contents.push({ role: "user", parts: [{ text: message }] });
-
-    const payload = {
-      systemInstruction: { parts: [{ text: systemInstruction }] },
-      contents,
-      generationConfig: {
-        temperature: 0.85,
-        topP: 0.95
-      }
-    };
-
-    let result = await callGeminiAPI(PRIMARY_MODEL, payload);
-    if (result.status === 404) {
-      result = await callGeminiAPI(FALLBACK_MODEL, payload);
+      return res.status(gRes.status || 500).json({ error: gRes.error });
     }
 
-    if (result.status < 200 || result.status >= 300) {
-      return res.status(result.status).json({
-        error: result.data.error?.message || "Gemini API error"
-      });
+    // শুধু Groq key থাকলে সরাসরি Groq চালাবে
+    const groqRes = await askGroq(systemInstruction, history, message);
+    if (groqRes.ok) {
+      return res.json({ reply: groqRes.reply, provider: "groq" });
     }
-
-    const replyText =
-      result.data.candidates?.[0]?.content?.parts?.[0]?.text ||
-      "দুঃখিত, এই মুহূর্তে উত্তর তৈরি করতে পারিনি।";
-
-    res.json({ reply: replyText, modelUsed: PRIMARY_MODEL });
+    return res.status(groqRes.status || 500).json({ error: groqRes.error });
   } catch (err) {
     res.status(500).json({ error: err.message || "Internal server error" });
   }
